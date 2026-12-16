@@ -8,6 +8,7 @@ import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+from lightllm.server.core.objs import FinishStatus
 from lightllm.server.detokenization import decode_req as decode_req_module
 from lightllm.server.detokenization.decode import decode_token
 from lightllm.server.detokenization.decode_req import DecodeReq
@@ -36,14 +37,16 @@ class TestDetokenization(unittest.TestCase):
             input_len=len(prompt_ids),
             shm_prompt_ids=SimpleNamespace(arr=np.array(prompt_ids + output_ids, dtype=np.int64)),
             sample_params=SimpleNamespace(**params),
+            finish_status=FinishStatus(),
+            finish_token_index=-1,
         )
         return DecodeReq(req)
 
-    def decode_stream(self, decode_req, output_ids):
+    def decode_stream(self, decode_req, output_ids, eos_id=None):
         pieces = []
         for token_id in output_ids:
             decode_req.output_ids.append(token_id)
-            pieces.append(decode_token(self.tokenizer, decode_req, token_id, []))
+            pieces.append(decode_token(self.tokenizer, decode_req, token_id, eos_id or []))
         return pieces
 
     def test_init_leaves_long_prompt_in_shared_memory(self):
@@ -117,6 +120,59 @@ class TestDetokenization(unittest.TestCase):
         output_ids = self.tokenizer.encode("你 world", add_special_tokens=False)
         decode_req = self.make_decode_req(prompt_ids, output_ids)
         self.assertEqual("".join(self.decode_stream(decode_req, output_ids)), "你 world")
+
+    def test_final_token_flushes_incomplete_utf8_on_length_truncation(self):
+        prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)
+        # "你" encodes to 3 UTF-8 byte tokens; truncating at max_tokens=1 leaves a single incomplete byte.
+        char_ids = self.tokenizer.encode("你", add_special_tokens=False)
+        self.assertGreater(len(char_ids), 1)
+        truncated_ids = [char_ids[0]]
+
+        decode_req = self.make_decode_req(prompt_ids, truncated_ids)
+        decode_req.req.finish_status = FinishStatus(FinishStatus.FINISHED_LENGTH)
+        decode_req.req.finish_token_index = len(prompt_ids)
+
+        pieces = self.decode_stream(decode_req, truncated_ids)
+        self.assertEqual(pieces, ["\ufffd"])
+        self.assertEqual(decode_req.read_offset, len(prompt_ids) + 1)
+
+    def test_incomplete_utf8_followed_by_eos_flushes_before_dropping_eos(self):
+        prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)
+        char_ids = self.tokenizer.encode("你", add_special_tokens=False)
+        eos_id = self.tokenizer.convert_tokens_to_ids("<image>")
+        output_ids = [char_ids[0], eos_id]
+
+        decode_req = self.make_decode_req(prompt_ids, output_ids)
+        decode_req.req.finish_status = FinishStatus(FinishStatus.FINISHED_STOP)
+        decode_req.req.finish_token_index = len(prompt_ids) + 1
+
+        pieces = self.decode_stream(decode_req, output_ids, [eos_id])
+        self.assertEqual(pieces, ["", "\ufffd"])
+
+    def test_eos_after_complete_output_does_not_repeat_text(self):
+        prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)
+        output_ids = self.tokenizer.encode("hello", add_special_tokens=False)
+        eos_id = self.tokenizer.convert_tokens_to_ids("<image>")
+        output_ids.append(eos_id)
+
+        decode_req = self.make_decode_req(prompt_ids, output_ids)
+        decode_req.req.finish_status = FinishStatus(FinishStatus.FINISHED_STOP)
+        decode_req.req.finish_token_index = len(prompt_ids) + len(output_ids) - 1
+
+        pieces = self.decode_stream(decode_req, output_ids, [eos_id])
+        self.assertEqual("".join(pieces), "hello")
+        self.assertEqual(decode_req.read_offset, len(prompt_ids) + len(output_ids) - 1)
+
+    def test_non_final_eos_inside_utf8_sequence_does_not_flush(self):
+        prompt_ids = self.tokenizer.encode("prompt", add_special_tokens=False)
+        char_ids = self.tokenizer.encode("你", add_special_tokens=False)
+        eos_id = self.tokenizer.convert_tokens_to_ids("<image>")
+        output_ids = [char_ids[0], eos_id, char_ids[1], char_ids[2]]
+
+        decode_req = self.make_decode_req(prompt_ids, output_ids, ignore_eos=True)
+        pieces = self.decode_stream(decode_req, output_ids, [eos_id])
+        self.assertEqual(pieces, ["", "", "", "你"])
+        self.assertEqual(decode_req.read_offset, len(prompt_ids) + len(output_ids))
 
 
 if __name__ == "__main__":

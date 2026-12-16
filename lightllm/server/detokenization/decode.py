@@ -12,11 +12,18 @@ def decode_token(
     eos_id: List[int],
 ) -> str:
 
-    is_eos_id = new_token_id in eos_id
-    if is_eos_id and not decode_req.req.sample_params.print_eos_token:
-        return ""
+    is_final = decode_req.is_final_token()
+    drop_eos = new_token_id in eos_id and not decode_req.req.sample_params.print_eos_token
+    next_read_offset = decode_req.input_len + len(decode_req.output_ids)
+    if drop_eos:
+        # 流结束时需冲刷 EOS 前可能挂起的不完整 UTF-8 序列。
+        next_read_offset -= 1
+        if not is_final or decode_req.read_offset >= next_read_offset:
+            return ""
 
     prefix_tokens, read_tokens = decode_req.get_decode_tokens()
+    if drop_eos:
+        read_tokens = read_tokens[:-1]
     # 增量反分词会分别解码“已读前缀”和“前缀 + 新 token”，通过两者的文本差提取新增内容。
     # 初始解码窗口会保留 prompt 末尾的上下文（默认最多 5 个 token，由 LIGHTLLM_DECODE_PREFIX_LENGTH 配置），
     # 以正确处理分词边界和未完整的 UTF-8 字符。
@@ -43,10 +50,10 @@ def decode_token(
         skip_special_tokens=decode_req.req.sample_params.skip_special_tokens,
         spaces_between_special_tokens=decode_req.req.sample_params.add_spaces_between_special_tokens,
     )
-    if len(new_text) > len(prefix_text) and not new_text.endswith("\ufffd"):
+    if len(new_text) > len(prefix_text) and (is_final or not new_text.endswith("\ufffd")):
         new_text = new_text[len(prefix_text) :]
         decode_req.prefix_offset = decode_req.read_offset
-        decode_req.read_offset = len(decode_req.output_ids) + decode_req.input_len
+        decode_req.read_offset = next_read_offset
         return new_text
     else:
         return ""
